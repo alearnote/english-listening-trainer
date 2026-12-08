@@ -1,5 +1,8 @@
 const express = require("express");
 const path = require("path");
+const WebSocket = require("ws");
+const { createSpeechSynthesizer } = require("./lib/realtime-speech");
+const { createToeicGenerator } = require("./lib/toeic-generation");
 require("dotenv").config();
 
 const app = express();
@@ -8651,16 +8654,13 @@ Rules:
 }});
 
 
-async function toeicGenerateJson(prompt,photo){
-  const messages=[{role:"user",content:photo?[{type:"text",text:prompt},{type:"image_url",image_url:{url:photo}}]:prompt}];
-  const r=await fetch("https://api.openai.com/v1/chat/completions",{
-    method:"POST",headers:{Authorization:`Bearer ${OPENAI_API_KEY}`,"Content-Type":"application/json"},
-    body:JSON.stringify({model:process.env.TOEIC_MODEL||"gpt-4.1-mini",messages,response_format:{type:"json_object"},temperature:0.7})
-  });
-  const data=await r.json();
-  if(!r.ok)throw Error(data.error?.message||`AI API error (${r.status})`);
-  return parseJson(data.choices?.[0]?.message?.content);
-}
+const toeicGenerateJson = createToeicGenerator({
+  apiKey: OPENAI_API_KEY,
+  configuredModel: process.env.TOEIC_MODEL,
+  fetchImpl: fetch,
+  parseJson,
+  outputText,
+});
 // TOEIC Part 5: independent semantic/grammar review after generation.
 // Conservative: reject anything ambiguous or unnatural; never auto-correct a flawed question.
 async function validateToeicPart5(questions){
@@ -8862,7 +8862,31 @@ app.post("/api/toeic",requireKey,async(req,res)=>{
     res.json({part,part5_skills:part===5?part5Plan.map(p=>p.skill):[],heading:String(d.heading||`Part ${part}`),passage:String(d.passage||""),audio_script:String(d.audio_script||""),questions:d.questions});
   }catch(e){console.error("TOEIC generation error",e);res.status(500).json({error:`TOEIC問題生成エラー: ${e.message||"不明なエラー"}`});}
 });
-app.post("/api/speech",requireKey,async(req,res)=>{try{const text=String(req.body.text||"").trim();if(!text)return res.status(400).json({error:"読み上げる英文がありません。"});const r=await fetch("https://api.openai.com/v1/audio/speech",{method:"POST",headers:{Authorization:`Bearer ${OPENAI_API_KEY}`,"Content-Type":"application/json"},body:JSON.stringify({model:"gpt-4o-mini-tts",voice:"alloy",input:text,response_format:"mp3"})});if(!r.ok)return res.status(r.status).json({error:(await r.text())||"音声生成に失敗しました。"});res.set("Content-Type","audio/mpeg");res.send(Buffer.from(await r.arrayBuffer()));}catch(e){console.error(e);res.status(500).json({error:e.message||"音声生成に失敗しました。"});}});
+const synthesizeSpeech = createSpeechSynthesizer({
+  apiKey: OPENAI_API_KEY,
+  WebSocket,
+});
+app.post("/api/speech", requireKey, async (req, res) => {
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  if (!text) return res.status(400).json({ error: "読み上げる英文がありません。" });
+  if (text.length > 6000) return res.status(400).json({ error: "読み上げる英文が長すぎます。" });
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  res.once("close", abort);
+  try {
+    const wav = await synthesizeSpeech(text, { signal: controller.signal });
+    if (!res.destroyed) res.type("audio/wav").send(wav);
+  } catch (error) {
+    if (controller.signal.aborted || res.destroyed) return;
+    console.error("Speech synthesis failed:", error.message);
+    const timedOut = error.code === "SPEECH_TIMEOUT";
+    res.status(timedOut ? 504 : 502).json({
+      error: timedOut ? "音声生成が時間内に完了しませんでした。" : "音声生成に失敗しました。",
+    });
+  } finally {
+    res.off("close", abort);
+  }
+});
 
 app.post("/api/listening-translation-check",requireKey,async(req,res)=>{try{
   const sentence=String(req.body.sentence||"").trim();
@@ -8894,4 +8918,7 @@ No markdown.`;
 
 app.post("/api/explain",requireKey,async(req,res)=>{try{const sentence=String(req.body.sentence||""),answer=String(req.body.answer||"");const p=`You are an English listening coach for a Japanese learner. Correct English: ${sentence}. Learner's dictation: ${answer}. Return ONLY JSON {"feedback":"Japanese feedback in 3-5 concise sentences","focus":["short Japanese focus point 1","short Japanese focus point 2"]}. Explain what was correct/missed, likely listening causes such as linking/weak forms/reductions/rhythm, and one practice tip. No markdown.`;res.json(await generateJson(p));}catch(e){console.error(e);res.status(500).json({error:e.message||"解説生成に失敗しました。"});}});
 
-app.listen(PORT,"0.0.0.0",()=>console.log(`English Trainer running on port ${PORT}`));
+if (require.main === module) {
+  app.listen(PORT,"0.0.0.0",()=>console.log(`English Trainer running on port ${PORT}`));
+}
+module.exports = app;
